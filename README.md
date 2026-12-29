@@ -1,10 +1,10 @@
-# Airline Only · Chrome prototype
+# FareDirect · Chrome prototype
 
 An experimental extension for one-way searches on the English version of Google Flights. Use US dollars for this release. No account, API key or backend is needed.
 
 ## Install on desktop Chrome
 
-1. Clone this repository or select **Code → Download ZIP** on GitHub and extract the archive. Keep the folder on your computer. No build step or dependency installation is needed to use the extension.
+1. Run `git clone https://github.com/akshaykg42/faredirect.git` or select **Code → Download ZIP** on GitHub and extract the archive. Keep the folder on your computer. No build step or dependency installation is needed to use the extension.
 2. Open `chrome://extensions` in the address bar and enable **Developer mode**.
 3. Choose **Load unpacked**. Select the **`extension/`** subfolder inside the repository. It contains `manifest.json`.
 4. Reload any existing [Google Flights](https://www.google.com/travel/flights?hl=en&curr=USD) tabs. Choose **One way**, set the language to English and the currency to USD, then run a search.
