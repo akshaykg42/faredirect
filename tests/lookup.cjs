@@ -27,6 +27,8 @@ test('selected itinerary link matches Google-generated AA3 one-way URL', () => {
   assert.equal(flight.route,'JFK → LAX');
   assert.equal(flight.arrival,'2:28 PM');
   assert.equal(isOneWayBooking(booking),true);
+  assert.equal(isOneWayBooking(booking, flight.id),true);
+  assert.equal(isOneWayBooking(booking, 'wrong-id'),false);
   assert.equal(isOneWayBooking(url),false);
 });
 test('reject malformed links, other origins, round trips and missing identity', () => {
@@ -37,6 +39,8 @@ test('reject malformed links, other origins, round trips and missing identity', 
   assert.equal(readSearch(text,booking).kind,'other');
   assert.equal(readSearch('Loading results',url).flights.length,0);
   assert.equal(isOneWayBooking(booking.replace('mAEC','mAEB')),false);
+  assert.equal(isOneWayBooking(booking.replace('google.com','example.com')),false);
+  assert.equal(isOneWayBooking(booking+'!'),false);
 });
 test('cancelled checks and cross-origin URLs never create a frame', async () => {
   const [flight] = readSearch(markup([row('3')]), url).flights;
@@ -76,7 +80,7 @@ test('slow booking gets time to settle, currency changes and timeouts release th
   function navigate(href) { doc.URL = href; doc.location = new URL(href); }
   const frame = {contentDocument:doc,style:{},setAttribute(){},remove(){removed++;}};
   globalThis.document = {createElement:() => frame,body:{append:() => navigate(url)}};
-  globalThis.AirlineSellers = Object.assign(() => fare,{moreOptions:()=>null,count:()=>Number(!!fare)});
+  globalThis.AirlineSellers = () => ({fare, count:Number(!!fare)});
   t.after(() => { delete globalThis.document; delete globalThis.AirlineSellers; });
   function tick(ms) {
     for (let i = 0; i < ms; i += 300) { t.mock.timers.tick(300); poll?.(); }

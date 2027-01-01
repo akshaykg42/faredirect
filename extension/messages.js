@@ -1,6 +1,5 @@
 // Text used by the comparison panel, itinerary rows, and booking banner.
 (() => {
-  const languages = ['en', 'es', 'fr', 'de', 'pt', 'hi'];
   const strings = {
     title: ['Airline only','Solo aerolíneas','Compagnies uniquement','Nur Fluggesellschaften','Só companhias aéreas','सिर्फ़ एयरलाइन'],
     fares: ['Airline fares','Tarifas de aerolíneas','Tarifs des compagnies','Flugpreise der Airlines','Tarifas das companhias','एयरलाइन के किराए'],
@@ -51,7 +50,7 @@
     stops: ['{0} stops via {1}','{0} escalas en {1}','{0} escales à {1}','{0} Stopps über {1}','{0} escalas em {1}','{1} में {0} स्टॉप']
   };
   FareLocale.text = lang => {
-    const index = Math.max(0, languages.indexOf(lang));
+    const index = Math.max(0, FareLocale.languages.indexOf(lang));
     return (key, ...values) => strings[key][index].replace(/\{(\d+)\}/g, (_, n) => values[n]);
   };
 })();

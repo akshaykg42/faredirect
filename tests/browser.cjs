@@ -21,7 +21,7 @@ header{margin:10px 0 20px;font-size:18px} small{font-size:14px;color:#555}
 </style><header>Sample fares · New York to Los Angeles <small> &nbsp; · &nbsp; One way &nbsp; · &nbsp; Economy</small></header>
 <div role="main">Original results</div></html>`;
 
-async function harness(t, url, pageHtml, mock, serve, simulate = "") {
+async function harness(t, url, pageHtml, {mock, flights = [], booking, frameUrl = url, simulate = ""}) {
   const executablePath = process.env.CHROMIUM_PATH ||
     ['/usr/lib/chromium/chromium', '/usr/bin/chromium'].find(file => fs.existsSync(file));
   const browser = await chromium.launch({executablePath});
@@ -35,9 +35,16 @@ async function harness(t, url, pageHtml, mock, serve, simulate = "") {
   await session.send('Page.enable');
   const js = content.js.map(f => f === 'lookup.js' && mock ? mock : read('extension/' + f)).join('\n;\n');
   const css = content.css.map(f => read('extension/' + f)).join('\n');
+  const links = Object.fromEntries(flights.map(f => [f.rowId, f.bookingUrl]));
   await session.send('Page.addScriptToEvaluateOnNewDocument', {
     worldName: 'airline-only-test',
-    source: `if (window !== window.top) { ${simulate} } else window.addEventListener("DOMContentLoaded", () => {
+    source: `if (window !== window.top) {
+      document.addEventListener('click', event => {
+        const row = event.target.closest('[data-id]');
+        if (row) location.href = ${JSON.stringify(links)}[row.dataset.id];
+      });
+      ${simulate}
+    } else window.addEventListener("DOMContentLoaded", () => {
       const style = document.createElement("style");
       style.textContent = ${JSON.stringify(css)};
       document.head.append(style);
@@ -46,11 +53,15 @@ async function harness(t, url, pageHtml, mock, serve, simulate = "") {
   });
   // Intercept new booking tabs as well as the search page and lookup frames.
   await page.context().route('**/*', route => {
-    if (route.request().url() === url) return route.fulfill({
-      contentType:'text/html; charset=utf-8', body:pageHtml,
+    const href = route.request().url();
+    const contentType = 'text/html; charset=utf-8';
+    if (href === url || href === frameUrl) return route.fulfill({
+      contentType, body:pageHtml,
       headers:{'content-security-policy':"script-src 'none'"}
     });
-    return serve ? serve(route) : route.abort();
+    const index = flights.findIndex(f => f.bookingUrl === href);
+    if (index < 0) return route.abort();
+    return route.fulfill({contentType, body:booking(index, route.request())});
   });
   await page.goto(url);
   t.after(() => assert.deepEqual(errors, []));
@@ -65,10 +76,7 @@ function mockedLookup() {
   }));
   let retry = false;
   globalThis.AirlineLookup = {
-    readSearch() {
-      return location.search.includes('round') ?
-        {kind:'unsupported', flights:[], message:'One way only'} : {kind:'oneway', flights};
-    },
+    readSearch: () => location.search.includes('round') ? {kind:'unsupported', flights:[]} : {kind:'oneway', flights},
     async check(flight) {
       if (flight.id === '1') return {status:'unavailable'};
       if (flight.id === '2' && !retry) { retry = true; throw new Error('server error'); }
@@ -92,7 +100,7 @@ async function shot(page, name) {
 }
 
 test('opt in, sort, retry, paginate, restore native results, SPA changes', async t => {
-  const page = await harness(t, sampleURL, html, '('+mockedLookup.toString()+')();');
+  const page = await harness(t, sampleURL, html, {mock:`(${mockedLookup})();`});
   const toggle = page.getByRole('switch', {name:'Airline only'});
   const native = page.locator('[role=main]');
   const prices = page.locator('#ao-panel .ao-flight .ao-price strong');
@@ -140,7 +148,7 @@ test('slow checks, unverified prices and agency-only results have distinct state
       }
       return {status:'unavailable'};
     };`;
-  const page = await harness(t, sampleURL, html, mock);
+  const page = await harness(t, sampleURL, html, {mock});
   const toggle = page.getByRole('switch',{name:'Airline only'});
   await toggle.click();
   const slow = page.locator('.ao-slow');
@@ -199,21 +207,11 @@ test('full lookup through same-origin frames, lower agency fares ignored, bookin
   const markup = file ? read(file+'.html') : searchFixture();
   const flights = globalThis.AirlineLookup.readSearch(markup,url).flights.slice(0,6);
   assert.equal(flights.length,6);
-  const links = Object.fromEntries(flights.map(f => [f.rowId,f.bookingUrl]));
-  // Simulate Google's selection handler. The top-level document and the extension
-  // must agree on the selected flight before the seller DOM can be consumed.
-  const selection = `document.addEventListener('click', event => {
-    const row = event.target.closest('[data-id]');
-    if (row) location.href = ${JSON.stringify(links)}[row.dataset.id];
-  });`;
   const bookings = [];
-  const page = await harness(t, url, markup, null, route => {
-    const href = route.request().url();
-    const index = flights.findIndex(f => f.bookingUrl === href);
-    if (index === -1) return route.abort();
-    bookings.push(href);
-    return route.fulfill({contentType:'text/html; charset=utf-8',body:bookingFixture(itineraries[index])});
-  },selection);
+  const page = await harness(t, url, markup, {flights, booking(index, request) {
+    bookings.push(request.url());
+    return bookingFixture(itineraries[index]);
+  }});
   const toggle = page.locator('#ao-panel [role=switch]');
   await toggle.click();
   await page.locator('#ao-panel .ao-detail').filter({hasText:/6 of/}).waitFor({timeout:45000});
@@ -259,7 +257,6 @@ test('JAL Delhi–Seattle: late results, airport transfer, USD comparison and bo
     <script>AF_initDataCallback({data:${JSON.stringify([null,null,[rows]])},sideChannel:{}})</script>`;
   const flights = globalThis.AirlineLookup.readSearch(data([first,second]),url).flights;
   assert.match(flights[1].stops,/HND → NRT .*change airports/);
-  const links = Object.fromEntries(flights.map(f => [f.rowId, f.bookingUrl]));
   const morning = '<div data-id="morning"><div role="link" aria-label="Select flight">JAL</div></div>';
   const evening = `<div data-id="evening">
     <div role="link" aria-label="From 4165 US dollars. 1 stop flight with JAL. Leaves Indira Gandhi International Airport at 7:55 PM on Wednesday, March 3 and arrives at Seattle-Tacoma International Airport at 10:05 AM on Thursday, March 4. Total duration 27 hr 40 min. Layover (1 of 1) is a 11 hr 30 min layover in Tokyo. Transfer here from Haneda Airport to Narita International Airport. Select flight"></div>
@@ -271,43 +268,45 @@ test('JAL Delhi–Seattle: late results, airport transfer, USD comparison and bo
   const simulate = `document.addEventListener('DOMContentLoaded', () => {
     if (location.pathname !== '/travel/flights/search') return;
     document.querySelector('[role=main]').insertAdjacentHTML('beforeend', ${JSON.stringify(evening)});
-    document.addEventListener('click', e => {
-      const row = e.target.closest('[data-id]');
-      if (row) location.href = ${JSON.stringify(links)}[row.dataset.id];
-    });
   });`;
-  const page = await harness(t, url, markup, null, route => {
-    const index = flights.findIndex(f => f.bookingUrl === route.request().url());
-    if (index === -1) return route.abort();
-    const [price,rupees] = index ? [4271,399642] : [4261,398936];
-    return route.fulfill({contentType:'text/html; charset=utf-8', body:`<main>
+  const page = await harness(t, url, markup, {flights, simulate, booking(index) {
+    const [price,rupees] = index ? [4271,399642] : [4264,399116];
+    return `<main>
       <div><div>Book with JAL<div>Airline</div></div>
       <button aria-label="Continue to book with JAL airline for ${price} US dollars (Equivalent to ${rupees} Indian rupees on JAL)">Continue</button></div>
-      <div>Book with Booking.com<button aria-label="Continue to book with Booking.com for 4157 US dollars">Continue</button></div>
-    </main>`});
-  }, simulate);
+      <div>Book with Adam Vacations<button aria-label="Continue to book with Adam Vacations for 4128 US dollars (Equivalent to 386351 Indian rupees on Adam Vacations)">Continue</button></div>
+    </main>`;
+  }});
   const toggle = page.getByRole('switch', {name:'Airline only'});
   await toggle.waitFor();
   await page.locator('[role=main]').evaluate((el, extra) => el.insertAdjacentHTML('beforeend', extra), evening);
   await toggle.click();
   await page.getByText('2 of 2 checked', {exact:true}).waitFor({timeout:10000});
   const rows = page.locator('.ao-flight');
-  assert.deepEqual(await rows.locator('.ao-price strong').allTextContents(), ['$4,261','$4,271']);
+  assert.deepEqual(await rows.locator('.ao-price strong').allTextContents(), ['$4,264','$4,271']);
   assert.deepEqual(await rows.locator('.ao-price span').allTextContents(), ['Book with JAL','Book with JAL']);
   assert.match(await rows.first().innerText(), /1 stop via NRT/);
   assert.match(await rows.last().innerText(), /10:05 AM \+1[\s\S]*DEL → SEA[\s\S]*change airports/);
-  await page.goto(links.morning);
-  assert.match(await page.locator('#ao-booking').innerText(), /\$4,261 USD with JAL/);
+  await t.test('opening the Narita fare preserves both JAL comparisons and the late Google row', async () => {
+    const list = () => rows.evaluateAll(links => links.map(a => [a.innerText, a.href]));
+    const before = await list();
+    const [tab] = await Promise.all([page.waitForEvent('popup'), rows.first().click()]);
+    await tab.waitForURL(flights[0].bookingUrl);
+    await tab.close();
+    assert.deepEqual(await list(), before);
+    await toggle.click();
+    assert.deepEqual(await page.locator('[role=main] [data-id]:visible').evaluateAll(
+      entries => entries.map(el => el.dataset.id)), ['morning','evening']);
+  });
+  await page.goto(flights[0].bookingUrl);
+  assert.match(await page.locator('#ao-booking').innerText(), /\$4,264 USD with JAL/);
 });
 
 test('Spanish search keeps EUR through comparison, expanded offers, sorting and the booking banner', async t => {
   const url = searchUrl.replace('hl=en&gl=US&curr=USD','hl=es&gl=ES&curr=EUR');
   const html = searchFixture().replace('lang="en"', 'lang="es"').replaceAll('Select flight','Seleccionar vuelo');
   const flights = globalThis.AirlineLookup.readSearch(html, url).flights;
-  const links = Object.fromEntries(flights.map(f => [f.rowId, f.bookingUrl]));
-  const handler = `document.addEventListener("click", event => {
-    const row = event.target.closest("[data-id]");
-    if (row) location.href = ${JSON.stringify(links)}[row.dataset.id];
+  const simulate = `document.addEventListener("click", event => {
     if (event.target.getAttribute("aria-expanded") === "false") {
       event.target.setAttribute("aria-expanded","true");
       document.querySelector("template").replaceWith(document.querySelector("template").content.cloneNode(true));
@@ -315,19 +314,17 @@ test('Spanish search keeps EUR through comparison, expanded offers, sorting and 
   });`;
   const prices = [234, 209, 275, 180, 211, 190];
   const responses = [];
-  const page = await harness(t, url, html, null, route => {
-    const href = route.request().url();
-    const i = flights.findIndex(f => f.bookingUrl === href);
-    if (i < 0) return route.abort();
-    responses.push(href);
+  const page = await harness(t, url, html, {flights, simulate, booking(i, request) {
+    responses.push(request.url());
+    const main = request.frame() === page.mainFrame();
     const name = flights[i].airline;
     const fare = `<div><div>Reservar con ${name}<span>Compañía aérea</span></div>
       <button aria-label="Continuar para reservar con la compañía aérea ${name} por ${prices[i]} euros (Equivale a 250 dólares estadounidenses en el sitio web de ${name})">Continuar</button></div>`;
-    return route.fulfill({contentType:'text/html; charset=utf-8',body:`<html lang="es"><main>
+    return `<html lang="es"><main>
       <div>Reservar con Agencia<button aria-label="Continuar para reservar con Agencia por 160 euros">Continuar</button></div>
-      ${route.request().frame() === page.mainFrame() ? fare : '<button aria-expanded="false">2 opciones de reserva más</button><template>'+fare+'</template>'}
-      </main><footer><button aria-label="Moneda EUR"></button></footer></html>`});
-  },handler);
+      ${main ? fare : '<button aria-expanded="false">2 opciones de reserva más</button><template>'+fare+'</template>'}
+      </main><footer><button aria-label="Moneda EUR"></button></footer></html>`;
+  }});
   const toggle = page.getByRole('switch',{name:'Solo aerolíneas'});
   await toggle.click();
   await page.getByText('6 de 6 verificados',{exact:true}).waitFor({timeout:25000});
@@ -359,9 +356,6 @@ test('LA 3698: Portuguese search and booking agree on the Brazilian fare despite
     <script type="text/plain">AF_initDataCallback({data:${JSON.stringify([null,null,[[[summary]]]])},sideChannel:{}})</script>
     </main>${footer}</html>`;
   const [flight] = AirlineLookup.readSearch(search,frameUrl).flights;
-  const handler = `document.addEventListener("click", e => {
-    if (e.target.closest("[data-id]")) location.href = ${JSON.stringify(flight.bookingUrl)};
-  });`;
   const card = (country, price) => `<div><div>Reserve com a LATAM<span>Companhia aérea</span></div>
     <div>Preço local sujeito a regulamentos dos países: ${country}</div>
     <button aria-label="Continue para reservar com a companhia aérea LATAM por ${price}. Preço local sujeito a regulamentos dos países: ${country}">Continuar</button></div>`;
@@ -369,11 +363,7 @@ test('LA 3698: Portuguese search and booking agree on the Brazilian fare despite
     <div>Reserve com a kiss&amp;fly<button aria-label="Continue para reservar uma passagem de 224 Reais brasileiros (kiss&amp;fly)">Continuar</button></div>
     ${card('Estados Unidos', '260 Reais brasileiros (Equivalente ao preço de 46 Dólares americanos com o parceiro LATAM)')}
     ${card('Brasil','236 Reais brasileiros')}</main>${footer}</html>`;
-  const page = await harness(t,url,search,null,route => {
-    const href = route.request().url();
-    const body = href === frameUrl ? search : href === flight.bookingUrl ? booking : null;
-    return body ? route.fulfill({contentType:'text/html; charset=utf-8',body}) : route.abort();
-  },handler);
+  const page = await harness(t,url,search,{flights:[flight], frameUrl, booking:() => booking});
   await page.getByRole('switch',{name:'Só companhias aéreas'}).click();
   const result = page.locator('.ao-flight');
   await result.waitFor({timeout:12000});

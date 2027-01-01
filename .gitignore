@@ -3,3 +3,27 @@ test-results/
 playwright-report/
 *.zip
 .DS_Store
+
+.env
+.env.*
+!.env.example
+
+# Keep raw Google Flights replay pairs under captures/ (SEARCH_FIXTURE).
+captures/
+*.url
+*.capture.html
+/flight-*.html
+/search.html
+/booking.html
+/tests/raw*.html
+*.har
+*.har.gz
+
+# Browser screenshots, including SHOTS output
+screenshots/
+[Ss]creenshot*.png
+capture.png
+desktop-demo.png
+mobile-demo.png
+fixture-search.png
+replayed-search.png

@@ -3,10 +3,8 @@
 (() => {
   "use strict";
   const base = "https://www.google.com/travel/flights/";
-  const unsupported = message => ({ kind: "unsupported", flights: [], message });
   const pad = n => String(n).padStart(2, "0");
   const date = parts => parts.map(pad).join("-");
-  const clock = ([h, m = 0]) => (h % 12 || 12) + ":" + pad(m) + (h < 12 ? " AM" : " PM");
 
   // Read the wire fields used by Google's tfs links, retaining unrelated
   // fields byte-for-byte so that cabin, travelers and filters stay intact.
@@ -49,6 +47,14 @@
   const field = (key, s) => varint(key * 8 + 2) + varint(s.length) + s;
   const encode = s => btoa(s).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
   const decode = s => atob(s.replaceAll("-", "+").replaceAll("_", "/"));
+  function oneWay(url) {
+    const parts = fields(decode(url.searchParams.get("tfs")));
+    const legs = parts.filter(f => f.key === 3);
+    const trip = parts.find(f => f.key === 19);
+    if (legs.length !== 1 || (trip && trip.value !== 2)) throw Error("Expected a one-way trip");
+    return {parts, leg: fields(legs[0].value)};
+  }
+
   function segmentsOf(leg) {
     const segments = leg[2].map(s => ({
       from: s[3], to: s[6], day: date(s[20]), code: s[22][0], number: s[22][1]
@@ -60,19 +66,21 @@
     return segments;
   }
 
-  function datasets(doc) {
+  function* searchRows(doc) {
     const scripts = typeof doc === "string"
       ? Array.from(doc.matchAll(/<script\b[^>]*>(AF_initDataCallback\([\s\S]*?)<\/script>/gi), m => m[1])
       : Array.from(doc.scripts, n => n.textContent);
-    const data = [];
     for (const script of scripts) {
       if (!script.startsWith("AF_initDataCallback(")) continue;
       const match = script.match(/\bdata:\s*(\[[\s\S]*\]),\s*sideChannel:/);
-      if (match) {
-        try { data.push(JSON.parse(match[1])); } catch { /* ignore unrelated records */ }
+      if (!match) continue;
+      let data;
+      try { data = JSON.parse(match[1]); } catch { continue; }
+      for (const index of [2, 3]) {
+        const rows = data[index]?.[0];
+        if (Array.isArray(rows)) yield* rows;
       }
     }
-    return data;
   }
   function selection(seg) {
     return field(4, field(1, seg.from) + field(2, seg.day) + field(3, seg.to) +
@@ -95,8 +103,7 @@
     const hours = unit('hour'), minutes = unit('minute');
     return {
       t: FareLocale.text(lang),
-      time: lang === 'en' && locale === 'en' ? clock :
-        ([h, m = 0]) => FareLocale.clean(time.format(Date.UTC(2000,0,1,h,m))),
+      time: ([h, m = 0]) => FareLocale.clean(time.format(Date.UTC(2000,0,1,h,m))),
       duration: n => [n >= 60 && hours.format(Math.floor(n / 60)), n % 60 && minutes.format(n % 60)].filter(Boolean).join(' ')
     };
   }
@@ -126,54 +133,37 @@
   function readSearch(doc = document, href = location.href) {
     try {
       const url = new URL(href);
-      if (url.origin + url.pathname !== base + "search") return { kind: "other", flights: [] };
-      const tfs = url.searchParams.get("tfs");
-      if (!tfs) return unsupported("Run a one-way flight search to get started.");
-      const parts = fields(decode(tfs));
-      const legs = parts.filter(f => f.key === 3);
-      const trip = parts.find(f => f.key === 19);
-      if (legs.length !== 1 || trip && trip.value !== 2) return unsupported("Choose a one-way trip to check airline prices.");
-      const leg = fields(legs[0].value);
-      if (leg.some(f => f.key === 4)) return { kind: "other", flights: [] };
-      if (typeof doc !== "string") {
-        const initial = Array.from(doc.scripts).find(s => s.textContent.startsWith("var AF_initDataKeys"));
-        if (!initial?.textContent.includes(tfs)) {
-          const flights = currentRows(doc, href);
-          return { kind: "oneway", flights, needsRefresh: !flights.length };
+      const other = {kind:"other", flights:[]};
+      if (url.origin + url.pathname !== base + "search") return other;
+      const {parts, leg} = oneWay(url);
+      if (leg.some(f => f.key === 4)) return other;
+      // The switch only needs the trip type. Read the list when it is enabled.
+      if (doc === null) return {kind:"oneway", flights:[]};
+      const live = typeof doc !== "string";
+      const known = new Map();
+      const initial = live && [...doc.scripts].find(s => s.textContent.startsWith("var AF_initDataKeys"));
+      if (!live || initial?.textContent.includes(url.searchParams.get("tfs"))) {
+        const {locale, lang} = FareLocale.settings(live ? doc : href);
+        const ui = labels(locale, lang);
+        for (const row of searchRows(doc)) {
+          if (!Array.isArray(row?.[0]?.[2])) continue;
+          try {
+            const flight = flightRecord(row, url, parts, leg, ui);
+            known.set(flight.id, flight);
+          } catch { /* Skip incomplete itineraries. */ }
         }
       }
-      const { locale, lang } = FareLocale.settings(typeof doc === 'string' ? href : doc);
-      const ui = labels(locale, lang);
-      const flights = new Map();
-      for (const data of datasets(doc)) {
-        for (const index of [2, 3]) {
-          const rows = data[index]?.[0];
-          if (!Array.isArray(rows)) continue;
-          for (const row of rows) {
-            if (!Array.isArray(row?.[0]?.[2])) continue;
-            try {
-              const f = flightRecord(row, url, parts, leg, ui);
-              flights.set(f.id, f);
-            } catch { /* Never guess the identity of an unsupported row. */ }
-          }
-        }
-      }
-      if (typeof doc !== "string") {
-        // Keep Google's current order and late results, retaining full segment
-        // identities whenever the rendered row matches the initial data.
-        const rows = currentRows(doc, href, flights.values());
-        if (rows.length || !flights.size) return { kind: "oneway", flights: rows, needsRefresh: !rows.length };
-      }
-      return { kind: "oneway", flights: [...flights.values()] };
+      // Prefer Google's current order and late arrivals over the initial list.
+      const rows = live ? liveRows(doc, href, known.values()) : [];
+      const flights = rows.length ? rows.map(({node, ...row}) => row) : [...known.values()];
+      return {kind:"oneway", flights};
     } catch {
-      return unsupported("Could not read this Google Flights search.");
+      return {kind:"unsupported", flights:[]};
     }
   }
   async function freshSearch(signal) {
     const url = new URL(location.href);
     if (url.origin + url.pathname !== base + "search") throw Error("Search changed");
-    const rows = currentRows(document, url.href);
-    if (rows.length) return {kind: "oneway", flights: rows};
     const response = await fetch(url, {
       signal: AbortSignal.any([signal, AbortSignal.timeout(30000)].filter(Boolean)), mode: "same-origin", redirect: "error"
     });
@@ -236,10 +226,6 @@
     }
     return [...rows.values()].filter(Boolean);
   }
-  function currentRows(doc, href, known) {
-    const rows = liveRows(doc, href, known);
-    return rows.map(({ node, ...row }) => row);
-  }
   function findRow(doc, flight) {
     if (flight.id.startsWith('local ')) {
       const matches = [...doc.querySelectorAll(rowSelector)].filter(node =>
@@ -263,11 +249,17 @@
     row.click();
     return true;
   }
-  function selectionId(href) {
-    const token = new URL(href).searchParams.get("tfs");
-    const trip = fields(decode(token)).filter(f => f.key === 3);
-    if (trip.length !== 1) return null;
-    return encode(fields(trip[0].value).filter(f => f.key === 4).map(f => f.raw).join(""));
+  function isOneWayBooking(href = location.href, expectedId) {
+    try {
+      const url = new URL(href);
+      if (url.origin + url.pathname !== base + "booking") return false;
+      const {leg} = oneWay(url);
+      const selected = leg.filter(f => f.key === 4).map(f => f.raw).join("");
+      // Rows matched by visible text have no encoded segment ID.
+      return !!selected && (!expectedId || expectedId.includes(" ") || encode(selected) === expectedId);
+    } catch {
+      return false;
+    }
   }
 
   function check(flight, signal, config) {
@@ -318,8 +310,7 @@
             return;
           }
           if (page !== base + "booking" || !selected) throw Error("Unexpected page");
-          const id = selectionId(doc.URL);
-          if (!id || !isOneWayBooking(doc.URL) || (!flight.id.includes(" ") && flight.id !== id)) throw Error("Itinerary changed");
+          if (!isOneWayBooking(doc.URL, flight.id)) throw Error("Itinerary changed");
           // Long-haul bookings can still be fetching prices 30 seconds after
           // selection. Give the verified booking its own bounded wait.
           if (!bookingStarted) {
@@ -327,21 +318,20 @@
             clearTimeout(timeout);
             timeout = setTimeout(expire, 60000);
           }
-          const more = globalThis.AirlineSellers.moreOptions(doc);
+          const {more, fare, count} = AirlineSellers(doc, config.currency);
           if (more) {
             lastOffers = null;
             if (!expanded) more.click();
             expanded = true;
             return;
           }
-          const result = globalThis.AirlineSellers(doc, config.currency);
           // Wait for the set of online offers to stabilize after lazy loading.
-          const offers = JSON.stringify([result, globalThis.AirlineSellers.count(doc)]);
-          if (!result || offers !== lastOffers) {
+          const offers = JSON.stringify([fare, count]);
+          if (!fare || offers !== lastOffers) {
             lastOffers = offers;
             stableSince = Date.now();
           } else if (Date.now() - stableSince >= 600) {
-            end(null, { ...result, bookingUrl: doc.URL });
+            end(null, { ...fare, bookingUrl: doc.URL });
             return;
           }
           if (/Oops, something went wrong\./.test(doc.body.innerText)) throw Error("Booking options failed");
@@ -354,14 +344,5 @@
       document.body.append(frame);
     });
   }
-  function isOneWayBooking(href = location.href) {
-    try {
-      const url = new URL(href);
-      const trip = fields(decode(url.searchParams.get("tfs"))).find(f => f.key === 19);
-      return url.origin + url.pathname === base + "booking" && (!trip || trip.value === 2) && !!selectionId(href);
-    } catch {
-      return false;
-    }
-  }
-  globalThis.AirlineLookup = { readSearch, freshSearch, check, openFlight, isOneWayBooking, openSearch: f => f.bookingUrl };
+  globalThis.AirlineLookup = {readSearch, freshSearch, check, openFlight, isOneWayBooking};
 })();

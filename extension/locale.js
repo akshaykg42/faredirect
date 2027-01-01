@@ -2,7 +2,7 @@
 (() => {
   'use strict';
   const currencies = new Set(Intl.supportedValuesOf('currency'));
-  const languages = new Set(['en', 'es', 'fr', 'de', 'pt', 'hi']);
+  const languages = ['en', 'es', 'fr', 'de', 'pt', 'hi'];
   const clean = text => (text || '').normalize('NFKC').replace(/[\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, '').replace(/\s+/g, ' ').trim();
   function displayedCurrency(page) {
     for (const el of page?.querySelectorAll('footer button[aria-label], [role=contentinfo] button[aria-label]') || []) {
@@ -16,7 +16,7 @@
     const tag = (page?.documentElement.lang || query.get('hl') || 'en').replaceAll('_', '-');
     let locale;
     try { locale = new Intl.Locale(tag); } catch { locale = new Intl.Locale('en'); }
-    const lang = languages.has(locale.language) ? locale.language : 'en';
+    const lang = languages.includes(locale.language) ? locale.language : 'en';
     const currency = displayedCurrency(page) || (query.get('curr') || fallback).toUpperCase();
     return {locale: locale.toString(), lang, currency: currencies.has(currency) ? currency : null};
   }
@@ -27,9 +27,8 @@
     const key = locale + '/' + currency;
     if (cache.has(key)) return cache.get(key);
     const fmt = options => new Intl.NumberFormat(locale, {style:'currency', currency, ...options});
-    const standard = fmt({});
-    const precision = standard.resolvedOptions().maximumFractionDigits;
-    const display = fmt({minimumFractionDigits:0});
+    const display = fmt({trailingZeroDisplay:'stripIfInteger'});
+    const precision = display.resolvedOptions().maximumFractionDigits;
     const parts = new Intl.NumberFormat(locale).formatToParts(12345.6);
     const decimal = parts.find(p => p.type === 'decimal')?.value || '.';
     const group = clean(parts.find(p => p.type === 'group')?.value) || ' ';
@@ -73,10 +72,10 @@
       const amount = Number(integer + (fraction ? '.' + fraction : ''));
       return amount > 0 && Number.isSafeInteger(Math.round(amount * 10 ** precision)) ? amount : null;
     }
-    const result = {parse, format: n => (Number.isInteger(n) ? display : standard).format(n)};
+    const result = {parse, format:display.format};
     cache.set(key, result);
     return result;
   }
 
-  globalThis.FareLocale = {settings, displayedCurrency, money, clean};
+  globalThis.FareLocale = {languages, settings, displayedCurrency, money, clean};
 })();

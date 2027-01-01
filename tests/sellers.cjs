@@ -29,7 +29,7 @@ async function bookingPage(t) {
   await load('sellers.js');
   const parse = markup => page.evaluate(html => {
     document.querySelector('main').innerHTML = html;
-    return globalThis.AirlineSellers(document);
+    return AirlineSellers(document).fare;
   }, markup);
   return { page, load, parse };
 }
@@ -39,6 +39,8 @@ test('USD booking cards and booking banner', async t => {
   assert.deepEqual(await parse(agency + airline), expected);
   assert.deepEqual(await parse(airline + agency), expected);
   assert.deepEqual(await parse(airline.replace('<span>Airline</span>', '<span aria-label="Airline"></span>')), expected);
+  assert.deepEqual(await parse(airline.replace('<span>Airline</span>', '<img alt="Airline">')), expected);
+  assert.deepEqual(await parse(airline.replace('<span>Airline</span>', '<img aria-label="Agency" alt="Airline">')), {status:'unavailable'});
   assert.deepEqual(await parse(airline.replace('>Airline<','>\u2066Airline\u2069<')), expected);
   assert.deepEqual(await parse(airline.replace('Book with Frontier<span>Airline</span>', '<div aria-label="Book with Frontier Airline"></div>')), expected);
   assert.deepEqual(await parse(airline.replace('>Airline<','>Airline deals<')), { status:'unavailable' });
@@ -275,7 +277,7 @@ test('currency context rejects mixed amounts and malformed grouping', async t =>
   const usd = '<div>Book with Delta<span>Airline</span><button aria-label="Continue to book with Delta for 45 US dollars">Continue</button></div>';
   await page.evaluate(() => history.replaceState({}, '', '?curr=EUR'));
   assert.equal((await parse(usd+pair)).price,92);
-  assert.equal(await page.evaluate(() => AirlineSellers(document, 'USD')), null);
+  assert.equal(await page.evaluate(() => AirlineSellers(document, 'USD').fare), null);
   for (const wrong of ['9,2 euros','-92 euros','-€92','.92 euros','92 euros per person','92 US dollars (Equivalent to 82 euros on JAL)']) {
     assert.equal(await parse(pair.replace('92 euros',wrong)), null);
   }

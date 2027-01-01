@@ -104,26 +104,21 @@
     return null;
   }
 
-  function buttons(doc, format) {
-    return [...doc.querySelectorAll(controls)].filter(b => format.action.test(clean(b.getAttribute('aria-label'))));
-  }
-  function moreOptions(doc) {
-    const format = formats[settings(doc).lang];
-    return [...doc.querySelectorAll('[aria-expanded="false"]')].find(el =>
-      format.more.test(clean(el.getAttribute('aria-label') || el.textContent)));
-  }
-
-  function airlineSellers(doc, expectedCurrency) {
+  // The lookup needs the count and best fare from the same set of controls.
+  globalThis.AirlineSellers = function (doc, expectedCurrency) {
     const config = settings(doc, expectedCurrency);
-    if (!config.currency || expectedCurrency && expectedCurrency !== config.currency) return null;
-    const prices = money(config);
+    if (!config.currency || expectedCurrency && expectedCurrency !== config.currency) return {fare:null, count:0};
     const format = formats[config.lang];
+    const more = [...doc.querySelectorAll('[aria-expanded="false"]')].find(el =>
+      format.more.test(clean(el.getAttribute('aria-label') || el.textContent)));
+    const buttons = [...doc.querySelectorAll(controls)].filter(b => format.action.test(clean(b.getAttribute('aria-label'))));
+    const prices = money(config);
     const translated = doc.documentElement.classList.contains('translated-ltr') && config.lang === 'en';
     const t = FareLocale.text(config.lang);
     const badges = format.badge.map(compact);
     let parsed = false;
     let best = null;
-    for (const button of buttons(doc, format)) {
+    for (const button of buttons) {
       if (button.matches(':disabled,[aria-disabled=true]')) continue;
       const quote = offer(clean(button.getAttribute('aria-label')), format, prices);
       if (!quote) continue;
@@ -134,10 +129,10 @@
         const text = clean(card.textContent);
         const flat = compact(text);
         // A cheaper cabin can share a seller heading with a matching fare.
-        if (format.different.test(flat) && buttons(card, format).length === 1) mismatch = true;
-        const headings = [...card.querySelectorAll('[aria-label]')].map(el => clean(el.getAttribute('aria-label')))
-          .filter(value => (config.lang === 'hi' ? format.heading.test(value) : value.search(format.heading) === 0) &&
-            !format.action.test(value));
+        if (format.different.test(flat) && !buttons.some(b => b !== button && card.contains(b))) mismatch = true;
+        const aria = [...card.querySelectorAll('[aria-label]')].map(el => clean(el.getAttribute('aria-label')));
+        const headings = aria.filter(value => !format.action.test(value) &&
+          (config.lang === 'hi' ? format.heading.test(value) : value.search(format.heading) === 0));
         if (!format.heading.test(text) && !headings.length) continue;
         if (headings.length > 1 || text.split(format.heading).length > 2) break;
         const labels = [...card.querySelectorAll('span,div,b,strong,h2,h3,h4,font'),
@@ -160,12 +155,10 @@
         }
         if (quote.equivalentSeller && compact(quote.equivalentSeller) !== compact(seller)) break;
         parsed = true;
-        if (mismatch || format.separate.test(flat)) break;
-        if (!matches()) break;
-        const badge = names.some(combined) || labels.some(v => badges.includes(compact(v))) ||
-          [...card.querySelectorAll('[aria-label],img[alt]')].some(el =>
-            badges.includes(compact(el.getAttribute('aria-label') || el.getAttribute('alt'))));
-        if (!badge) break;
+        if (mismatch || format.separate.test(flat) || !matches()) break;
+        const isBadge = value => badges.includes(compact(value));
+        if (!names.some(combined) && !labels.some(isBadge) && !aria.some(isBadge) &&
+            ![...card.querySelectorAll('img[alt]')].some(img => !img.getAttribute('aria-label') && isBadge(img.alt))) break;
         if (!best || price < best.price) {
           best = {status:'found', seller, price, displayPrice:prices.format(price)};
           if (notice) best.notice = notice;
@@ -173,9 +166,6 @@
         break;
       }
     }
-    return best || (parsed ? {status:'unavailable'} : null);
-  }
-  airlineSellers.moreOptions = moreOptions;
-  airlineSellers.count = doc => buttons(doc, formats[settings(doc).lang]).length;
-  globalThis.AirlineSellers = airlineSellers;
+    return {more, count:buttons.length, fare:best || (parsed ? {status:'unavailable'} : null)};
+  };
 })();

@@ -16,10 +16,10 @@
     panel.classList.toggle('ao-dark', dark);
   }
 
-  function element(tag, name, text) {
+  function element(tag, name, ...children) {
     const node = document.createElement(tag);
     if (name) node.className = 'ao-' + name;
-    if (text) node.textContent = text;
+    node.append(...children);
     return node;
   }
 
@@ -42,72 +42,55 @@
 
   function flightRow(flight, fare) {
     const link = element('a', fare ? 'flight' : 'manual');
-    link.href = fare?.bookingUrl || lookup.openSearch?.(flight) || flight.bookingUrl;
+    link.href = fare?.bookingUrl || flight.bookingUrl;
     link.target = '_blank';
     link.rel = 'noopener noreferrer';
-    // Use the verified booking URL in a new tab. Navigating the search away
-    // discards all completed checks. Manual rows may only have a search URL.
+    // Manual rows may only have a search URL.
     if (!fare?.bookingUrl) {
       link.addEventListener('click', event => {
         if (!event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey &&
             lookup.openFlight?.(flight)) event.preventDefault();
       });
     }
-    const times = element('span', 'pair');
-    times.append(element('strong', '', flight.departure + ' – ' + flight.arrival),
+    const times = element('span', 'pair', element('strong', '', flight.departure + ' – ' + flight.arrival),
       element('span', '', flight.airline));
-    const route = element('span', 'pair');
-    route.append(element('span', '', flight.route),
+    const route = element('span', 'pair', element('span', '', flight.route),
       element('span', '', [flight.duration, flight.stops].filter(Boolean).join(' · ')));
-    const price = element('span', 'price');
-    if (fare) {
-      price.append(element('strong', '', fare.displayPrice),
-        element('span', '', t('book', fare.seller)));
-      if (fare.notice) price.append(element('span', '', fare.notice));
-    } else {
-      price.append(element('strong', '', t('manual')), element('span', '', t('unverified')));
-    }
+    const price = element('span', 'price', element('strong', '', fare ? fare.displayPrice : t('manual')),
+      element('span', '', fare ? t('book', fare.seller) : t('unverified')));
+    if (fare?.notice) price.append(element('span', '', fare.notice));
     link.append(times, route, price, icon('M7 17 18 6M7 6h11v11'));
     return link;
   }
 
-  function mount(main, href, source) {
+  function mount(main, href, kind) {
     const panel = element('section');
     panel.id = 'ao-panel';
     panel.translate = false;
     syncTheme(panel);
     panel.setAttribute('aria-label', t('fares'));
-    const bar = element('div', 'bar');
-    const badge = element('span', 'badge');
-    badge.append(icon('m3 10 18-7-7 18-3-8-8-3Zm8 3L21 3'));
-    const title = element('div', 'title');
+    const badge = element('span', 'badge', icon('m3 10 18-7-7 18-3-8-8-3Zm8 3L21 3'));
     const hint = element('span', 'hint');
-    title.append(element('strong', '', t('title')), hint);
+    const title = element('div', 'title', element('strong', '', t('title')), hint);
     const toggle = button('switch', '', () => {
       enabled = !enabled;
       update();
     });
     toggle.setAttribute('role', 'switch');
     toggle.setAttribute('aria-label', t('title'));
-    toggle.disabled = source.kind !== 'oneway';
-    bar.append(badge, title, toggle);
-    panel.append(bar);
+    toggle.disabled = kind !== 'oneway';
+    panel.append(element('div', 'bar', badge, title, toggle));
     main.before(panel);
 
     let controller;
-    function stop() {
-      controller?.abort();
-      controller = null;
-      panel.querySelector('.ao-results')?.remove();
-    }
-
     function update() {
-      stop();
+      controller?.abort();
+      panel.querySelector('.ao-results')?.remove();
       const active = enabled && !toggle.disabled;
       toggle.setAttribute('aria-checked', String(active));
       panel.classList.remove('ao-active');
       if (!active) {
-        hint.textContent = source.kind === 'oneway' ? t('intro') : t('oneway');
+        hint.textContent = toggle.disabled ? t('oneway') : t('intro');
         return;
       }
       hint.textContent = t('active') + ' · ' + config.currency;
@@ -116,12 +99,10 @@
       panel.classList.add('ao-active');
     }
     update();
-    return { main, panel, href, remove() { stop(); panel.remove(); } };
+    return { main, panel, href, remove() { controller?.abort(); panel.remove(); } };
   }
 
   function showResults(panel, signal, href) {
-    const results = element('div', 'results');
-    const summary = element('div', 'summary');
     const status = element('span', 'status');
     status.setAttribute('role', 'status');
     const detail = element('span', 'detail');
@@ -133,31 +114,19 @@
     const progress = element('progress');
     progress.setAttribute('aria-label', t('checking'));
     const rows = element('div', 'list');
-    const manual = element('div', 'unchecked');
-    const manualRows = new Map();
-    manual.append(element('div', 'manual-heading', t('pending')));
+    const manual = element('div', 'unchecked', element('div', 'manual-heading', t('pending')));
     manual.hidden = true;
-    const footer = element('div', 'footer');
     const more = button('more', '', () => run(false));
     const retry = button('retry', t('retry'), () => run(true));
-    summary.append(status, detail, slow);
-    footer.append(more, retry);
-    results.append(summary, progress, rows, manual, footer);
-    panel.append(results);
+    const footer = element('div', 'footer', more, retry);
+    panel.append(element('div', 'results', element('div', 'summary', status, detail, slow),
+      progress, rows, manual, footer));
 
     let flights;
-    let checked = 0;
     let unavailable = 0;
     const failed = [];
-    const matches = [];
     const stale = () => signal.aborted || href !== location.href || !panel.isConnected;
-
-    function failedCheck(flight) {
-      failed.push(flight);
-      const row = flightRow(flight, null);
-      manualRows.set(flight, row);
-      manual.append(row);
-    }
+    const checked = () => rows.childElementCount + unavailable + failed.length;
 
     function render(busy) {
       clearTimeout(waitTimer);
@@ -165,15 +134,16 @@
       if (busy) waitTimer = setTimeout(() => {
         if (!stale()) slow.hidden = false;
       }, 10000);
-      const count = matches.length;
-      const remaining = flights.length - checked;
+      const count = rows.childElementCount;
+      const done = checked();
+      const remaining = flights.length - done;
       progress.max = flights.length;
-      progress.value = checked;
+      progress.value = done;
       progress.hidden = !busy;
       status.textContent = count ? t(count === 1 ? 'one' : 'count', count)
         : busy ? t('checking')
         : failed.length ? t('unknown') : t('none');
-      const numbers = [t('progress', checked, flights.length)];
+      const numbers = [t('progress', done, flights.length)];
       if (unavailable) numbers.push(t('unavailable', unavailable));
       if (failed.length) numbers.push(t('failed', failed.length));
       detail.textContent = numbers.join(' · ');
@@ -192,12 +162,10 @@
         progress.hidden = footer.hidden = true;
         try {
           // Google can replace the original flights without changing the URL.
-          const source = lookup.readSearch(document, href);
-          const data = source.needsRefresh ? await lookup.freshSearch(signal) : source;
+          let data = lookup.readSearch(document, href);
+          if (data.kind === 'oneway' && !data.flights.length) data = await lookup.freshSearch(signal);
           if (stale()) return;
-          if (data.kind !== 'oneway' || !data.flights.length) {
-            throw new Error('No matching flights');
-          }
+          if (!data.flights.length) throw new Error('No matching flights');
           flights = data.flights;
           retrying = false;
         } catch {
@@ -209,38 +177,30 @@
           return;
         }
       }
-      const queue = retrying ? failed.splice(0, batchSize) : flights.slice(checked, checked + batchSize);
-      if (retrying) {
-        checked -= queue.length;
-        for (const flight of queue) {
-          manualRows.get(flight)?.remove();
-          manualRows.delete(flight);
-        }
-      }
+      const start = checked();
+      const queue = retrying ? failed.splice(0, batchSize).map(({flight, row}) => {
+        row.remove();
+        return flight;
+      }) : flights.slice(start, start + batchSize);
       render(true);
 
       async function worker() {
         while (queue.length && !stale()) {
           const flight = queue.shift();
-          try {
-            const fare = await lookup.check(flight, signal, config);
-            if (stale()) return;
-            if (fare.status === 'found') {
-              const row = flightRow(flight, fare);
-              const next = matches.findIndex(item => item.price > fare.price);
-              const index = next === -1 ? matches.length : next;
-              rows.insertBefore(row, rows.children[index] || null);
-              matches.splice(index, 0, fare);
-            } else if (fare.status === 'unavailable') {
-              unavailable++;
-            } else {
-              failedCheck(flight);
-            }
-          } catch {
-            if (stale()) return;
-            failedCheck(flight);
+          const fare = await lookup.check(flight, signal, config).catch(() => null);
+          if (stale()) return;
+          if (fare?.status === 'unavailable') {
+            unavailable++;
+          } else if (fare?.status === 'found') {
+            const row = flightRow(flight, fare);
+            row.dataset.price = fare.price;
+            const next = [...rows.children].find(el => Number(el.dataset.price) > fare.price);
+            rows.insertBefore(row, next || null);
+          } else {
+            const row = flightRow(flight, null);
+            failed.push({flight, row});
+            manual.append(row);
           }
-          checked++;
           render(true);
           if (queue.length) await new Promise(resolve => setTimeout(resolve, 600));
         }
@@ -251,12 +211,9 @@
     run(false);
   }
 
-  // Booking pages load the offers asynchronously. Use the same rules as the
-  // comparison list, and never touch the actual checkout buttons.
   function bookingBanner(main) {
     let banner = document.getElementById('ao-booking');
-    const fare = main && lookup.isOneWayBooking?.(location.href)
-      ? globalThis.AirlineSellers(document) : null;
+    const fare = main && lookup.isOneWayBooking?.(location.href) && AirlineSellers(document).fare;
     if (!fare) {
       banner?.remove();
       return;
@@ -267,11 +224,12 @@
       banner.translate = false;
       banner.setAttribute('role', 'status');
     }
-    const amount = fare.displayPrice?.includes(config.currency)
-      ? fare.displayPrice : fare.displayPrice + ' ' + config.currency;
-    const label = fare.status === 'found'
-      ? [t('title'), t('quote', amount, fare.seller), fare.notice, t('booking')].filter(Boolean).join(' · ')
-      : t('title') + ' · ' + t('none');
+    let label = t('title') + ' · ' + t('none');
+    if (fare.status === 'found') {
+      let price = fare.displayPrice;
+      if (!price.includes(config.currency)) price += ' ' + config.currency;
+      label = [t('title'), t('quote', price, fare.seller), fare.notice, t('booking')].filter(Boolean).join(' · ');
+    }
     if (banner.textContent !== label) banner.textContent = label;
     if (banner.nextElementSibling !== main) main.before(banner);
     syncTheme(banner);
@@ -283,29 +241,19 @@
     const href = location.href;
     const main = document.querySelector('main, [role="main"]');
     const next = FareLocale.settings(document);
-    if (config?.currency !== next.currency || config?.locale !== next.locale) {
-      current?.remove();
-      current = null;
+    const changed = config?.currency !== next.currency || config?.locale !== next.locale;
+    if (changed) {
       config = next;
       t = FareLocale.text(config.lang);
     }
-    if (!config.currency) {
-      document.getElementById('ao-booking')?.remove();
-      return;
-    }
-    bookingBanner(location.pathname === '/travel/flights/booking' ? main : null);
-    if (current && current.href === href && current.main === main &&
+    bookingBanner(config.currency && location.pathname === '/travel/flights/booking' && main);
+    if (!changed && current && current.href === href && current.main === main &&
         current.panel.nextElementSibling === main) return;
     current?.remove();
     current = null;
-    if (!main || !location.pathname.startsWith('/travel/flights/search')) return;
-    let source;
-    try {
-      source = lookup.readSearch(document, href);
-    } catch {
-      return;
-    }
-    if (source.kind !== 'other') current = mount(main, href, source);
+    if (!config.currency || !main || location.pathname !== '/travel/flights/search') return;
+    const {kind} = lookup.readSearch(null, href);
+    if (kind !== 'other') current = mount(main, href, kind);
   }
 
   let timer;
