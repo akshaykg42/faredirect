@@ -104,6 +104,7 @@
 #ao-panel button.ao-switch[aria-checked=true]::after { margin-left: 20px; }
 #ao-panel .ao-summary { flex-wrap: wrap; justify-content: space-between; row-gap: 4px; }
 #ao-panel .ao-status { font-weight: 500; }
+#ao-panel .ao-slow { flex-basis: 100%; color: var(--ao-muted); }
 #ao-panel progress {
   display: block;
   width: 100%;

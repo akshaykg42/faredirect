@@ -1,5 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+require('../extension/locale.js');
+require('../extension/messages.js');
 require('../extension/lookup.js');
 const { readSearch, isOneWayBooking, check } = globalThis.AirlineLookup;
 const base = 'https://www.google.com/travel/flights/';
@@ -40,4 +42,62 @@ test('cancelled checks and cross-origin URLs never create a frame', async () => 
   const [flight] = readSearch(markup([row('3')]), url).flights;
   await assert.rejects(check(flight, AbortSignal.abort()), {name:'AbortError'});
   await assert.rejects(check({...flight,searchUrl:'https://example.com/'}), /Invalid search/);
+});
+
+test('localized live rows retain the carrier when Google inserts a transfer warning', () => {
+  const warning = 'अपना चेक-इन किया सामान खुद ही ट्रांसफ़र करना';
+  const link = {
+    getAttribute: () => '353399 भारतीय रुपए से शुरू. Air India और Alaska की 1 स्टॉप वाली फ़्लाइट.',
+    parentElement: {
+      dataset: {id:'live'},
+      innerText: ['2:10 pm','–','6:42 pm',warning,'Air India, Alaskaएयरलाइन: Horizon Air as Alaska Horizon',
+        '18 घंटा 2 मिनट','DEL–SEA','1 स्टॉप','1 घंटा 55 मिनट YVR','₹3,53,399',warning].join('\n')
+    }
+  };
+  const [flight] = readSearch({scripts:[],querySelectorAll:() => [link]},url).flights;
+  assert.equal(flight.airline, 'Air India, Alaska');
+  assert.equal(flight.stops, '1 स्टॉप · ' + warning);
+  assert.equal(flight.route, 'DEL → SEA');
+});
+
+test('slow booking gets time to settle, currency changes and timeouts release the frame', async t => {
+  t.mock.timers.enable({apis:['setTimeout','Date']});
+  // Node 22's mock clock reschedules an interval cleared inside its callback.
+  let poll;
+  t.mock.method(globalThis, 'setInterval', fn => { poll = fn; });
+  t.mock.method(globalThis, 'clearInterval', () => { poll = null; });
+  const flight = {id:'local Test flight',searchUrl:url};
+  const config = {locale:'en',currency:'USD'};
+  let currency = 'USD', fare = null, removed = 0;
+  const doc = {readyState:'complete', body:{innerText:''}, querySelectorAll(selector) {
+    if (selector.startsWith('footer')) return [{getAttribute:() => 'Currency '+currency}];
+    return [{getAttribute:() => 'Test flight', click:() => navigate(booking)}];
+  }};
+  function navigate(href) { doc.URL = href; doc.location = new URL(href); }
+  const frame = {contentDocument:doc,style:{},setAttribute(){},remove(){removed++;}};
+  globalThis.document = {createElement:() => frame,body:{append:() => navigate(url)}};
+  globalThis.AirlineSellers = Object.assign(() => fare,{moreOptions:()=>null,count:()=>Number(!!fare)});
+  t.after(() => { delete globalThis.document; delete globalThis.AirlineSellers; });
+  function tick(ms) {
+    for (let i = 0; i < ms; i += 300) { t.mock.timers.tick(300); poll?.(); }
+  }
+  const slow = check(flight, null, config);
+  tick(39000);
+  assert.equal(removed,0);
+  fare = {status:'found',price:426};
+  tick(1200);
+  assert.equal((await slow).price,426);
+  assert.equal(removed,1);
+  const changed = check(flight, null, config);
+  tick(1200);
+  currency = 'EUR';
+  tick(300);
+  await assert.rejects(changed,/currency changed/);
+  assert.equal(removed,2);
+  currency = 'USD';
+  fare = null;
+  const stalled = check(flight, null, config);
+  tick(63000);
+  await assert.rejects(stalled,/No booking data/);
+  assert.equal(removed,3);
 });

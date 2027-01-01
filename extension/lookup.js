@@ -89,7 +89,18 @@
     }
     return link.href;
   }
-  function flightRecord(row, url, parts, leg) {
+  function labels(locale, lang) {
+    const time = new Intl.DateTimeFormat(locale, {hour:'numeric', minute:'2-digit', timeZone:'UTC'});
+    const unit = name => new Intl.NumberFormat(locale, {style:'unit', unit:name, unitDisplay:'short'});
+    const hours = unit('hour'), minutes = unit('minute');
+    return {
+      t: FareLocale.text(lang),
+      time: lang === 'en' && locale === 'en' ? clock :
+        ([h, m = 0]) => FareLocale.clean(time.format(Date.UTC(2000,0,1,h,m))),
+      duration: n => [n >= 60 && hours.format(Math.floor(n / 60)), n % 60 && minutes.format(n % 60)].filter(Boolean).join(' ')
+    };
+  }
+  function flightRecord(row, url, parts, leg, ui) {
     const summary = row[0];
     const segments = segmentsOf(summary);
     const id = segments.map(selection).join("");
@@ -99,14 +110,16 @@
       segments[0].day !== leg.find(f => f.key === 2)?.value ||
       !/^[a-zA-Z0-9_-]+$/.test(summary[17])) throw Error("Unexpected search result");
     const n = segments.length - 1;
+    const connections = segments.slice(1).map((next, i) => segments[i].to === next.from
+      ? next.from : segments[i].to + " → " + next.from + " (" + ui.t('change') + ")");
     return {
       id: encode(id), rowId: summary[17], searchUrl: url.href,
       airline: summary[1].join(" · "),
-      departure: clock(summary[5]),
-      arrival: clock(summary[8]) + (days > 0 ? " +" + days : days < 0 ? " " + days : ""),
+      departure: ui.time(summary[5]),
+      arrival: ui.time(summary[8]) + (days > 0 ? " +" + days : days < 0 ? " " + days : ""),
       route: summary[3] + " → " + summary[6],
-      duration: [elapsed >= 60 && Math.floor(elapsed / 60) + " hr", elapsed % 60 && elapsed % 60 + " min"].filter(Boolean).join(" "),
-      stops: n ? n + (n === 1 ? " stop" : " stops") + " via " + segments.slice(1).map(s => s.from).join(", ") : "Nonstop",
+      duration: ui.duration(elapsed),
+      stops: !n ? ui.t('nonstop') : n === 1 ? ui.t('stop',connections[0]) : ui.t('stops',n,connections.join(', ')),
       bookingUrl: booking(url, parts, leg, id, row[1]?.[1])
     };
   }
@@ -129,6 +142,8 @@
           return { kind: "oneway", flights, needsRefresh: !flights.length };
         }
       }
+      const { locale, lang } = FareLocale.settings(typeof doc === 'string' ? href : doc);
+      const ui = labels(locale, lang);
       const flights = new Map();
       for (const data of datasets(doc)) {
         for (const index of [2, 3]) {
@@ -137,15 +152,17 @@
           for (const row of rows) {
             if (!Array.isArray(row?.[0]?.[2])) continue;
             try {
-              const f = flightRecord(row, url, parts, leg);
+              const f = flightRecord(row, url, parts, leg, ui);
               flights.set(f.id, f);
             } catch { /* Never guess the identity of an unsupported row. */ }
           }
         }
       }
-      if (!flights.size && typeof doc !== "string") {
-        const rows = currentRows(doc, href);
-        return { kind: "oneway", flights: rows, needsRefresh: !rows.length };
+      if (typeof doc !== "string") {
+        // Keep Google's current order and late results, retaining full segment
+        // identities whenever the rendered row matches the initial data.
+        const rows = currentRows(doc, href, flights.values());
+        if (rows.length || !flights.size) return { kind: "oneway", flights: rows, needsRefresh: !rows.length };
       }
       return { kind: "oneway", flights: [...flights.values()] };
     } catch {
@@ -166,34 +183,74 @@
   // During in-page searches Google often replaces the list without updating
   // its serialized result set. Match the full visible itinerary, never price
   // or position. Skip indistinguishable rows.
-  function liveRows(doc, href) {
+  const rowSelector = '[data-id] > [role="link"][aria-label], [role="link"][aria-label*="Select flight"]';
+  const localId = label => 'local ' + FareLocale.clean(label).replace(/^.*?\.\s+(?=\D)/, '');
+  function translatedRow(node, label, href) {
+    // Visible desktop rows have the same layout across languages. Match
+    // the full accessible itinerary in the frame, even when prices move.
+    const lines = node.parentElement.innerText.split('\n').map(FareLocale.clean).filter(Boolean);
+    const route = lines.findIndex(l => /^[A-Z]{3}\s*[-–→]\s*[A-Z]{3}$/.test(l));
+    if (route < 5 || !lines[route+1] || !/^\d{1,2}:\d{2}/.test(lines[0]) ||
+        !/^\d{1,2}:\d{2}/.test(lines[2])) return null;
+    // A self-transfer warning can appear between the arrival and the carrier.
+    const airline = lines[route-2].split('एयरलाइन:')[0].trim();
+    const warnings = lines.slice(3, route-2);
+    return {
+      id:localId(label), node, rowId:node.parentElement.dataset.id, searchUrl:href, bookingUrl:href,
+      departure:lines[0], arrival:lines[2], airline, duration:lines[route-1],
+      route:lines[route].replace(/\s*[-–→]\s*/, ' → '), stops:[lines[route+1], ...warnings].join(' · ')
+    };
+  }
+  function liveRows(doc, href, known = []) {
+    const byRow = new Map(Array.from(known, f => [f.rowId, f]));
     const rows = new Map();
-    for (const node of doc.querySelectorAll('[role="link"][aria-label*="Select flight"]')) {
+    for (const node of doc.querySelectorAll(rowSelector)) {
+      const rowId = node.parentElement.dataset.id;
+      const saved = byRow.get(rowId);
+      if (saved) {
+        rows.set(saved.id, { ...saved, node });
+        continue;
+      }
       const label = node.getAttribute("aria-label").replace(/\s+/g, " ").trim();
       const m = label.match(/((Nonstop|\d+ stops?) flight with (.+?)\. Leaves .+? at (\d+:\d\d [AP]M) on .+? and arrives at .+? at (\d+:\d\d [AP]M) on .+?\. Total duration (.+?)\..*?) (?:\d+ carry-on|\d+ checked|Select flight)/i);
-      if (!m) continue;
-      const airports = Array.from(node.parentElement.querySelectorAll("span,div"), el =>
-        el.childElementCount ? "" : el.textContent.trim()).filter(t => /^[A-Z]{3}$/.test(t));
-      const route = airports.slice(0, 2).join(" → ");
+      if (!m) {
+        const row = translatedRow(node, label, href);
+        if (row) rows.set(row.id, rows.has(row.id) ? null : row);
+        continue;
+      }
+      // Google repeats airport codes in accessible text. A carrier like JAL
+      // can also appear twice before the actual DEL and SEA airport codes.
+      const carriers = m[3].split(/, | and | · /);
+      const airports = new Set(Array.from(node.parentElement.querySelectorAll("span,div"), el =>
+        el.childElementCount ? "" : el.textContent.trim()).filter(t => /^[A-Z]{3}$/.test(t) && !carriers.includes(t)));
+      const route = [...airports].slice(0, 2).join(" → ");
+      const timeText = node.parentElement.textContent.replace(/\s+/g, " ");
+      const offset = timeText.split(m[5])[1]?.match(/^\s*([+-]\d+)/)?.[1];
+      const stops = m[2] + (/Transfer here from /i.test(m[1]) ? " · change airports" : "");
       const id = m[1] + " " + route;
-      const entry = { id, route, stops: m[2], airline: m[3], departure: m[4],
-        arrival: m[5], duration: m[6], searchUrl: href, bookingUrl: href,
-        rowId: node.parentElement.dataset.id, node };
+      const entry = { id, route, stops, airline: m[3], departure: m[4],
+        arrival: m[5] + (offset ? " " + offset : ""), duration: m[6], searchUrl: href, bookingUrl: href,
+        rowId, node };
       if (entry.rowId && rows.get(id)?.rowId === entry.rowId) continue;
       rows.set(id, rows.has(id) ? null : entry);
     }
     return [...rows.values()].filter(Boolean);
   }
-  function currentRows(doc, href) {
-    const rows = liveRows(doc, href);
+  function currentRows(doc, href, known) {
+    const rows = liveRows(doc, href, known);
     return rows.map(({ node, ...row }) => row);
   }
   function findRow(doc, flight) {
+    if (flight.id.startsWith('local ')) {
+      const matches = [...doc.querySelectorAll(rowSelector)].filter(node =>
+        localId(node.getAttribute('aria-label')) === flight.id);
+      return matches.length === 1 ? matches[0] : null;
+    }
     if (flight.id.includes(" ")) return liveRows(doc, flight.searchUrl).find(r => r.id === flight.id)?.node;
     const fresh = readSearch(doc, doc.URL).flights.find(f => f.id === flight.id);
     if (!fresh) {
       const matches = liveRows(doc, flight.searchUrl).filter(r =>
-        r.departure === flight.departure && r.arrival === flight.arrival.split(" +")[0] &&
+        r.departure === flight.departure && r.arrival === flight.arrival &&
         r.airline === flight.airline && r.route === flight.route && r.duration === flight.duration);
       return matches.length === 1 ? matches[0].node : null;
     }
@@ -213,23 +270,26 @@
     return encode(fields(trip[0].value).filter(f => f.key === 4).map(f => f.raw).join(""));
   }
 
-  function check(flight, signal) {
+  function check(flight, signal, config) {
     return new Promise((resolve, reject) => {
       signal?.throwIfAborted();
       const url = new URL(flight.searchUrl);
       if (url.origin + url.pathname !== base + "search") throw Error("Invalid search");
-      url.searchParams.set("hl", "en");
-      url.searchParams.set("curr", "USD");
+      config ||= FareLocale.settings(document);
+      url.searchParams.set("hl", config.locale);
+      url.searchParams.set("curr", config.currency);
       const frame = document.createElement("iframe");
       frame.setAttribute("aria-hidden", "true");
       frame.tabIndex = -1;
       frame.style.cssText = "position:fixed;left:-2000px;top:0;width:1280px;height:800px;visibility:hidden;pointer-events:none";
       let selected = false;
+      let bookingStarted = false;
       let expanded = false;
       let lastOffers;
       let stableSince;
       let readySince;
       const abort = () => end(signal.reason || Error("Canceled"));
+      const expire = () => end(Error("No booking data received"));
       function end(error, result) {
         clearInterval(poll);
         clearTimeout(timeout);
@@ -244,6 +304,9 @@
           if (!doc) throw Error("Google Flights is unavailable.");
           if (doc.URL === "about:blank" || doc.readyState !== "complete") return;
           const page = doc.location.origin + doc.location.pathname;
+          // Another tab may have changed the saved currency during this batch.
+          const currency = FareLocale.displayedCurrency(doc);
+          if (currency && currency !== config.currency) throw Error("Google Flights currency changed");
           if (page === base + "search") {
             if (selected) return;
             if (!readySince) readySince = Date.now();
@@ -257,17 +320,23 @@
           if (page !== base + "booking" || !selected) throw Error("Unexpected page");
           const id = selectionId(doc.URL);
           if (!id || !isOneWayBooking(doc.URL) || (!flight.id.includes(" ") && flight.id !== id)) throw Error("Itinerary changed");
-          const more = Array.from(doc.querySelectorAll('[aria-expanded="false"]')).find(el =>
-            /^(?:\d+ )?more booking options?$/i.test((el.getAttribute("aria-label") || el.textContent).trim()));
+          // Long-haul bookings can still be fetching prices 30 seconds after
+          // selection. Give the verified booking its own bounded wait.
+          if (!bookingStarted) {
+            bookingStarted = true;
+            clearTimeout(timeout);
+            timeout = setTimeout(expire, 60000);
+          }
+          const more = globalThis.AirlineSellers.moreOptions(doc);
           if (more) {
             lastOffers = null;
             if (!expanded) more.click();
             expanded = true;
             return;
           }
-          const result = globalThis.AirlineSellers(doc);
+          const result = globalThis.AirlineSellers(doc, config.currency);
           // Wait for the set of online offers to stabilize after lazy loading.
-          const offers = JSON.stringify([result, doc.querySelectorAll('[aria-label^="Continue to book with"]').length]);
+          const offers = JSON.stringify([result, globalThis.AirlineSellers.count(doc)]);
           if (!result || offers !== lastOffers) {
             lastOffers = offers;
             stableSince = Date.now();
@@ -279,7 +348,7 @@
         } catch (error) { end(error); }
       }
       const poll = setInterval(inspect, 300);
-      const timeout = setTimeout(() => end(Error("No booking data received")), 30000);
+      let timeout = setTimeout(expire, 30000);
       signal?.addEventListener("abort", abort, { once: true });
       frame.src = url.href;
       document.body.append(frame);
