@@ -133,6 +133,30 @@ test('opt in, sort, retry, paginate, restore native results, SPA changes', async
   await page.locator('#ao-panel').waitFor({state:'detached'});
 });
 
+test('two stalled lookups leave room for the queue, then late results join the sorted list', async t => {
+  const mock = `(${mockedLookup})();
+    let active = 0;
+    AirlineLookup.check = async flight => {
+      if (++active > 3) throw Error('too many concurrent checks');
+      if (+flight.id < 2) await new Promise(resolve => document.addEventListener('release', resolve, {once:true}));
+      active--;
+      const price = 100 + Number(flight.id);
+      return {status:'found', price, displayPrice:'$'+price, seller:flight.airline, bookingUrl:flight.bookingUrl};
+    };`;
+  const page = await harness(t, sampleURL, html, {mock});
+  await page.getByRole('switch', {name:'Airline only'}).click();
+  const prices = page.locator('.ao-price strong');
+  await page.getByText('4 of 7 checked', {exact:true}).waitFor({timeout:13000});
+  assert.deepEqual(await prices.allTextContents(), ['$102','$103','$104','$105']);
+  assert.ok(await page.locator('.ao-more').isHidden());
+  await page.evaluate(() => document.dispatchEvent(new Event('release')));
+  await page.locator('.ao-more').waitFor();
+  assert.deepEqual(await prices.allTextContents(), ['$100','$101','$102','$103','$104','$105']);
+  await page.locator('.ao-more').click();
+  await page.getByText('7 of 7 checked', {exact:true}).waitFor();
+  assert.equal(await prices.count(),7);
+});
+
 test('slow checks, unverified prices and agency-only results have distinct states', async t => {
   const mock = `(${mockedLookup.toString()})();
     const lookup = AirlineLookup;
@@ -201,7 +225,7 @@ function bookingFixture([code,number,name,hour,mins,price]) {
     <h2>Booking options</h2>${card('Agency',94,'')}${card(name,price,'Airline')}</main></body></html>`;
 }
 
-test('full lookup through same-origin frames, lower agency fares ignored, booking banner', async t => {
+test('identified flights skip search frames, ignore lower agency fares and retain booking links', async t => {
   const file = process.env.SEARCH_FIXTURE;
   const url = file ? read(file+'.url').trim() : searchUrl;
   const markup = file ? read(file+'.html') : searchFixture();
@@ -213,8 +237,13 @@ test('full lookup through same-origin frames, lower agency fares ignored, bookin
     return bookingFixture(itineraries[index]);
   }});
   const toggle = page.locator('#ao-panel [role=switch]');
+  const searches = [];
+  page.on('request', req => {
+    if (new URL(req.url()).pathname === '/travel/flights/search') searches.push(req.url());
+  });
   await toggle.click();
   await page.locator('#ao-panel .ao-detail').filter({hasText:/6 of/}).waitFor({timeout:45000});
+  assert.equal(searches.length,0);
   assert.equal(bookings.length,6);
   assert.equal(new Set(bookings).size,6);
   const prices = page.locator('#ao-panel .ao-flight .ao-price strong');
@@ -268,20 +297,30 @@ test('JAL Delhi–Seattle: late results, airport transfer, USD comparison and bo
   const simulate = `document.addEventListener('DOMContentLoaded', () => {
     if (location.pathname !== '/travel/flights/search') return;
     document.querySelector('[role=main]').insertAdjacentHTML('beforeend', ${JSON.stringify(evening)});
+  });
+  document.addEventListener('click', event => {
+    if (event.target.matches('[aria-expanded=false]')) {
+      event.target.setAttribute('aria-expanded','true');
+      document.querySelector('[hidden]').hidden = false;
+    }
   });`;
   const page = await harness(t, url, markup, {flights, simulate, booking(index) {
     const [price,rupees] = index ? [4271,399642] : [4264,399116];
     return `<main>
       <div><div>Book with JAL<div>Airline</div></div>
       <button aria-label="Continue to book with JAL airline for ${price} US dollars (Equivalent to ${rupees} Indian rupees on JAL)">Continue</button></div>
-      <div>Book with Adam Vacations<button aria-label="Continue to book with Adam Vacations for 4128 US dollars (Equivalent to 386351 Indian rupees on Adam Vacations)">Continue</button></div>
+      <button aria-expanded="false">1 more booking option</button>
+      <div hidden>Book with Adam Vacations<button aria-label="Continue to book with Adam Vacations for 4128 US dollars (Equivalent to 386351 Indian rupees on Adam Vacations)">Continue</button></div>
     </main>`;
   }});
   const toggle = page.getByRole('switch', {name:'Airline only'});
   await toggle.waitFor();
+  let searches = 0;
+  page.on('request', req => { if (req.url() === url) searches++; });
   await page.locator('[role=main]').evaluate((el, extra) => el.insertAdjacentHTML('beforeend', extra), evening);
   await toggle.click();
   await page.getByText('2 of 2 checked', {exact:true}).waitFor({timeout:10000});
+  assert.equal(searches,1); // Only the text-only evening row requires a search.
   const rows = page.locator('.ao-flight');
   assert.deepEqual(await rows.locator('.ao-price strong').allTextContents(), ['$4,264','$4,271']);
   assert.deepEqual(await rows.locator('.ao-price span').allTextContents(), ['Book with JAL','Book with JAL']);

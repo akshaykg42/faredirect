@@ -115,7 +115,7 @@
     const days = (Date.parse(date(summary[7])) - Date.parse(date(summary[4]))) / 86400000;
     if (!Number.isFinite(elapsed) || !Number.isFinite(days) ||
       segments[0].day !== leg.find(f => f.key === 2)?.value ||
-      !/^[a-zA-Z0-9_-]+$/.test(summary[17])) throw Error("Unexpected search result");
+      typeof summary[17] !== "string" || !/^[a-zA-Z0-9_-]+$/.test(summary[17])) throw Error("Unexpected search result");
     const n = segments.length - 1;
     const connections = segments.slice(1).map((next, i) => segments[i].to === next.from
       ? next.from : segments[i].to + " → " + next.from + " (" + ui.t('change') + ")");
@@ -249,12 +249,27 @@
     row.click();
     return true;
   }
-  function isOneWayBooking(href = location.href, expectedId) {
+  function isOneWayBooking(href = location.href, expectedId, search, direct = true) {
     try {
       const url = new URL(href);
-      if (url.origin + url.pathname !== base + "booking") return false;
-      const {leg} = oneWay(url);
+      if (url.origin + url.pathname !== base + "booking" || url.username || url.password ||
+          url.searchParams.getAll("tfs").length !== 1) return false;
+      const {parts, leg} = oneWay(url);
       const selected = leg.filter(f => f.key === 4).map(f => f.raw).join("");
+      if (search && direct) {
+        // Removing the selected segments must recover the original search,
+        // including cabin, passengers and filters.
+        const original = leg.filter(f => f.key !== 4).map(f => f.raw).join("");
+        const trip = parts.map(f => f.key === 3 ? field(3, original) : f.raw).join("");
+        if (trip !== decode(search.searchParams.get("tfs")) ||
+            url.searchParams.get("gl") !== search.searchParams.get("gl")) return false;
+      } else if (search) {
+        // Google's selection step can change filters and omit the region.
+        const context = list => list.filter(f => f.key === 8 || f.key === 9).map(f => f.raw).join("");
+        if (context(parts) !== context(oneWay(search).parts)) return false;
+        const region = url.searchParams.get("gl");
+        if (region && search.searchParams.has("gl") && region !== search.searchParams.get("gl")) return false;
+      }
       // Rows matched by visible text have no encoded segment ID.
       return !!selected && (!expectedId || expectedId.includes(" ") || encode(selected) === expectedId);
     } catch {
@@ -262,21 +277,39 @@
     }
   }
 
-  function check(flight, signal, config) {
+  async function check(flight, signal, config) {
+    signal?.throwIfAborted();
+    const search = new URL(flight.searchUrl);
+    if (search.origin + search.pathname !== base + "search" || search.username || search.password) {
+      throw Error("Invalid search");
+    }
+    config ||= FareLocale.settings(document);
+    // Text-only rows need Google's selection step. Never guess a booking URL.
+    if (flight.bookingUrl && flight.id && !flight.id.includes(" ") &&
+        isOneWayBooking(flight.bookingUrl, flight.id, search)) {
+      try {
+        return await lookup(flight, signal, config, search, true);
+      } catch {
+        // A stale link, redirect or failed load gets one normal search attempt.
+        signal?.throwIfAborted();
+      }
+    }
+    return lookup(flight, signal, config, search, false);
+  }
+
+  function lookup(flight, signal, config, search, direct) {
     return new Promise((resolve, reject) => {
       signal?.throwIfAborted();
-      const url = new URL(flight.searchUrl);
-      if (url.origin + url.pathname !== base + "search") throw Error("Invalid search");
-      config ||= FareLocale.settings(document);
+      const url = new URL(direct ? flight.bookingUrl : search);
       url.searchParams.set("hl", config.locale);
       url.searchParams.set("curr", config.currency);
       const frame = document.createElement("iframe");
       frame.setAttribute("aria-hidden", "true");
       frame.tabIndex = -1;
       frame.style.cssText = "position:fixed;left:-2000px;top:0;width:1280px;height:800px;visibility:hidden;pointer-events:none";
-      let selected = false;
+      let selected = direct;
       let bookingStarted = false;
-      let expanded = false;
+      let expandingFrom = -1;
       let lastOffers;
       let stableSince;
       let readySince;
@@ -294,12 +327,16 @@
         try {
           const doc = frame.contentDocument;
           if (!doc) throw Error("Google Flights is unavailable.");
-          if (doc.URL === "about:blank" || doc.readyState !== "complete") return;
+          if (doc.URL === "about:blank" || doc.readyState !== "complete") {
+            lastOffers = null;
+            return;
+          }
           const page = doc.location.origin + doc.location.pathname;
           // Another tab may have changed the saved currency during this batch.
-          const currency = FareLocale.displayedCurrency(doc);
+          const currency = FareLocale.displayedCurrency(doc) || new URL(doc.URL).searchParams.get("curr")?.toUpperCase();
           if (currency && currency !== config.currency) throw Error("Google Flights currency changed");
           if (page === base + "search") {
+            if (direct) throw Error("Booking redirected to search");
             if (selected) return;
             if (!readySince) readySince = Date.now();
             if (Date.now() - readySince < 500) return;
@@ -310,19 +347,36 @@
             return;
           }
           if (page !== base + "booking" || !selected) throw Error("Unexpected page");
-          if (!isOneWayBooking(doc.URL, flight.id)) throw Error("Itinerary changed");
-          // Long-haul bookings can still be fetching prices 30 seconds after
-          // selection. Give the verified booking its own bounded wait.
-          if (!bookingStarted) {
+          if (!isOneWayBooking(doc.URL, flight.id, search, direct)) throw Error("Itinerary changed");
+          const text = doc.body.innerText;
+          if (/Oops, something went wrong\./.test(text)) throw Error("Booking options failed");
+          const {more, fare, count} = AirlineSellers(doc, config.currency);
+          const main = doc.querySelector?.('main, [role=main]');
+          const busy = /\bGetting prices\b/i.test(text) || main && (
+            main.matches('[aria-busy=true]') || main.querySelector('[aria-busy=true]') ||
+            main.querySelector('progress, [role=progressbar]')?.checkVisibility({opacityProperty:true,visibilityProperty:true}));
+          // A direct URL can show Google's empty landing page. Keep the short
+          // deadline until we see evidence of an actual booking loading.
+          if (!bookingStarted && (!direct || count || more || busy)) {
             bookingStarted = true;
             clearTimeout(timeout);
             timeout = setTimeout(expire, 60000);
           }
-          const {more, fare, count} = AirlineSellers(doc, config.currency);
+          if (busy) {
+            lastOffers = null;
+            return;
+          }
           if (more) {
             lastOffers = null;
-            if (!expanded) more.click();
-            expanded = true;
+            if (expandingFrom === -1) {
+              expandingFrom = count;
+              more.click();
+            }
+            return;
+          }
+          // The expand control may disappear before the new cards arrive.
+          if (!count || count <= expandingFrom) {
+            lastOffers = null;
             return;
           }
           // Wait for the set of online offers to stabilize after lazy loading.
@@ -330,15 +384,14 @@
           if (!fare || offers !== lastOffers) {
             lastOffers = offers;
             stableSince = Date.now();
-          } else if (Date.now() - stableSince >= 600) {
+          } else if (Date.now() - stableSince >= (fare.status === 'unavailable' ? 1800 : 600)) {
             end(null, { ...fare, bookingUrl: doc.URL });
             return;
           }
-          if (/Oops, something went wrong\./.test(doc.body.innerText)) throw Error("Booking options failed");
         } catch (error) { end(error); }
       }
       const poll = setInterval(inspect, 300);
-      let timeout = setTimeout(expire, 30000);
+      let timeout = setTimeout(expire, direct ? 12000 : 30000);
       signal?.addEventListener("abort", abort, { once: true });
       frame.src = url.href;
       document.body.append(frame);

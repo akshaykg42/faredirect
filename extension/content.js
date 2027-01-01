@@ -184,6 +184,15 @@
       }) : flights.slice(start, start + batchSize);
       render(true);
 
+      // If both slots stall, let one extra worker drain the queue. The slow
+      // checks keep their original deadlines and can still return valid fares.
+      let watchdog, extra;
+      function watchProgress() {
+        clearTimeout(watchdog);
+        if (!extra && queue.length) watchdog = setTimeout(() => {
+          if (!stale() && queue.length) extra = worker();
+        }, 6000);
+      }
       async function worker() {
         while (queue.length && !stale()) {
           const flight = queue.shift();
@@ -202,10 +211,15 @@
             manual.append(row);
           }
           render(true);
+          watchProgress();
           if (queue.length) await new Promise(resolve => setTimeout(resolve, 600));
         }
       }
-      await Promise.all([worker(), worker()]);
+      const workers = [worker(), worker()];
+      watchProgress();
+      await Promise.all(workers);
+      clearTimeout(watchdog);
+      await extra;
       if (!stale()) render(false);
     }
     run(false);

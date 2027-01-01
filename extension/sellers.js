@@ -166,6 +166,9 @@
         break;
       }
     }
-    return {more, count:buttons.length, fare:best || (parsed ? {status:'unavailable'} : null)};
+    // Google sometimes pre-renders collapsed cards. Their buttons enter the
+    // layout only after expansion, even in an offscreen lookup frame.
+    const count = buttons.filter(button => button.getClientRects().length).length;
+    return {more, count, fare:best || (parsed ? {status:'unavailable'} : null)};
   };
 })();

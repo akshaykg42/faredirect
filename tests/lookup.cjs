@@ -64,12 +64,131 @@ test('localized live rows retain the carrier when Google inserts a transfer warn
   assert.equal(flight.route, 'DEL → SEA');
 });
 
-test('slow booking gets time to settle, currency changes and timeouts release the frame', async t => {
+function lookupClock(t) {
   t.mock.timers.enable({apis:['setTimeout','Date']});
   // Node 22's mock clock reschedules an interval cleared inside its callback.
   let poll;
   t.mock.method(globalThis, 'setInterval', fn => { poll = fn; });
   t.mock.method(globalThis, 'clearInterval', () => { poll = null; });
+  t.after(() => { delete globalThis.document; delete globalThis.AirlineSellers; });
+  return ms => {
+    for (let i = 0; i < ms; i += 300) { t.mock.timers.tick(300); poll?.(); }
+  };
+}
+
+function bookingTest(t) {
+  const tick = lookupClock(t);
+  const input = url + '&hl=en&gl=US&curr=EUR';
+  const [flight] = readSearch(markup([row('3')]),input).flights;
+  const config = {locale:'en-US', currency:'USD'};
+  const frames = [];
+  const doc = {readyState:'complete', body:{innerText:''}, querySelectorAll:()=>[],
+    querySelector:()=>null, documentElement:{lang:'en-US'}, scripts:[]};
+  function navigate(href) { doc.URL = href; doc.location = new URL(href); }
+  globalThis.document = {
+    createElement:()=>({contentDocument:doc,style:{},setAttribute(){},remove(){this.removed=true;}}),
+    body:{append(frame){frames.push(frame);navigate(frame.src);}}
+  };
+  const offers = {count:1, fare:{status:'found',price:185}};
+  globalThis.AirlineSellers = () => offers;
+  return {tick, flight, config, frames, doc, navigate, offers};
+}
+
+test('direct booking requires exact segments, search context and Google origin', async t => {
+  const {flight, config, frames} = bookingTest(t);
+  const link = new URL(flight.bookingUrl);
+  const bytes = Buffer.from(link.searchParams.get('tfs'),'base64url');
+  const change = (from,to) => {
+    const modified = new URL(link);
+    modified.searchParams.set('tfs',Buffer.from(bytes.toString('latin1').replace(from,to),'latin1').toString('base64url'));
+    assert.notEqual(modified.href,link.href);
+    return modified.href;
+  };
+  for (const bookingUrl of [link.href.replace('google.com','example.com'),link.href.replace('gl=US','gl=CA'),
+      link.href.replace('booking','search'),change('AA','BA'),change('\x48\x01','\x48\x03'),link.href+'&tfs=duplicate']) {
+    const controller = new AbortController();
+    const task = check({...flight,bookingUrl},controller.signal,config);
+    assert.equal(new URL(frames.at(-1).src).pathname,'/travel/flights/search');
+    controller.abort();
+    await assert.rejects(task,{name:'AbortError'});
+  }
+  const controller = new AbortController();
+  const task = check(flight,controller.signal,config);
+  const count = frames.length;
+  assert.equal(frames.at(-1).src,link.href.replace('hl=en','hl=en-US').replace('curr=EUR','curr=USD'));
+  controller.abort();
+  await assert.rejects(task,{name:'AbortError'});
+  assert.equal(frames.length,count);
+  assert.ok(frames.every(f=>f.removed));
+});
+
+test('redirect, wrong currency and timeouts get at most one search fallback', async t => {
+  const {tick,flight,config,frames,navigate} = bookingTest(t);
+  for (const destination of [url, booking.replace('google.com','example.com'),
+      flight.bookingUrl.replace('gl=US','gl=DE'), flight.bookingUrl, 'about:blank']) {
+    const start = frames.length;
+    const task = check(flight,null,config);
+    navigate(destination);
+    tick(destination==='about:blank' ? 12300 : 300);
+    await Promise.resolve();
+    assert.ok(frames[start].removed);
+    assert.equal(frames.length,start+2);
+    assert.equal(frames.at(-1).src,url+'&hl=en-US&gl=US&curr=USD');
+    navigate(booking); // This fallback never selected a search row.
+    tick(300);
+    await assert.rejects(task,/Unexpected page/);
+    assert.equal(frames.length,start+2);
+    assert.ok(frames.at(-1).removed);
+  }
+});
+
+test('a booking URL showing an empty page falls back to selecting the exact flight', async t => {
+  const {tick,flight,config,frames,doc,offers,navigate} = bookingTest(t);
+  const task = check(flight,null,config);
+  offers.count = 0;
+  offers.fare = null;
+  tick(12000);
+  await Promise.resolve();
+  assert.ok(frames[0].removed);
+  assert.equal(frames.length,2);
+  const selected = frames[0].src + '&tfu=selected';
+  doc.scripts = [
+    {textContent:'var AF_initDataKeys = ["'+doc.location.searchParams.get('tfs')+'"]'},
+    {textContent:markup([row('3')]).slice(8,-9)}
+  ];
+  doc.querySelector = selector => selector.startsWith('[data-id=') ? {click:()=>navigate(selected)} : null;
+  offers.fare = {status:'found',price:180};
+  offers.count = 1;
+  tick(2100);
+  assert.deepEqual(await task,{...offers.fare,bookingUrl:selected});
+  assert.ok(frames[1].removed);
+});
+
+test('slow or expanding offers cannot finalize a partial fare', async t => {
+  const {tick,flight,config,frames,doc,offers} = bookingTest(t);
+  const task = check(flight,null,config);
+  offers.fare = null;
+  tick(39000);
+  offers.fare = {status:'unavailable'};
+  tick(1200);
+  offers.more = {click(){delete offers.more;}};
+  offers.fare = {status:'found',price:250};
+  tick(2400);
+  assert.equal(frames.length,1);
+  assert.ok(!frames[0].removed);
+  offers.count++;
+  doc.querySelector=()=>({matches:()=>true}); // still busy
+  tick(1500);
+  assert.ok(!frames[0].removed);
+  doc.querySelector=()=>null;
+  offers.fare = {status:'found',price:171};
+  tick(900);
+  assert.equal((await task).price,171);
+  assert.ok(frames[0].removed);
+});
+
+test('slow booking gets time to settle, currency changes and timeouts release the frame', async t => {
+  const tick = lookupClock(t);
   const flight = {id:'local Test flight',searchUrl:url};
   const config = {locale:'en',currency:'USD'};
   let currency = 'USD', fare = null, removed = 0;
@@ -81,10 +200,6 @@ test('slow booking gets time to settle, currency changes and timeouts release th
   const frame = {contentDocument:doc,style:{},setAttribute(){},remove(){removed++;}};
   globalThis.document = {createElement:() => frame,body:{append:() => navigate(url)}};
   globalThis.AirlineSellers = () => ({fare, count:Number(!!fare)});
-  t.after(() => { delete globalThis.document; delete globalThis.AirlineSellers; });
-  function tick(ms) {
-    for (let i = 0; i < ms; i += 300) { t.mock.timers.tick(300); poll?.(); }
-  }
   const slow = check(flight, null, config);
   tick(39000);
   assert.equal(removed,0);
